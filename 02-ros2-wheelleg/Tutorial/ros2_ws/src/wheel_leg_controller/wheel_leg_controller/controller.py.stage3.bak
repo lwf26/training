@@ -1,0 +1,165 @@
+import math
+import numpy as np
+import rclpy
+from rclpy.node import Node
+from sensor_msgs.msg import Imu, JointState
+from geometry_msgs.msg import Twist
+from rm_msgs.msg import WheelLegCmd
+
+from wheel_leg_controller.vmc import FiveLinksParam
+
+
+class PIDController:
+    """腿长闭环 PID（移植自主循环 PIDController，max_i 对应 ki=0 时不积分）。"""
+
+    def __init__(self, kp, ki, kd, max_out, max_i, feedforward=0.0):
+        self.kp = kp
+        self.ki = ki
+        self.kd = kd
+        self.max_out = max_out
+        self.max_i = max_i
+        self.feedforward = feedforward
+        self.integral = 0.0
+        self.prev_error = 0.0
+
+    def compute(self, current, target):
+        error = target - current
+        self.integral += error
+        self.integral = float(np.clip(self.integral, -self.max_i, self.max_i))
+        derivative = error - self.prev_error
+        self.prev_error = error
+        output = self.kp * error + self.ki * self.integral + self.kd * derivative + self.feedforward
+        return float(np.clip(output, -self.max_out, self.max_out))
+
+
+class WheelLegController(Node):
+    def __init__(self):
+        super().__init__('wheel_leg_controller')
+
+        # ---- 周期与常量（与仿真 dt=0.002 一致）----
+        self.dt = 0.002
+        self.wheel_radius = 0.06
+        self.target_length = 0.10  # 目标腿长 m（主循环默认 0.1）
+
+        # ---- 轮速 PI（阶段 2，保持不变）----
+        self.target_v = 0.0
+        self.right_integral = 0.0
+        self.left_integral = 0.0
+        self.cur_right_wheel = 0.0
+        self.cur_left_wheel = 0.0
+        self.wheel_kp = 1.0
+        self.wheel_ki = 0.0
+        self.wheel_integral_limit = 1.0
+        self.wheel_torque_limit = 2.0
+
+        # ---- 机体姿态（IMU 四元数 -> pitch）----
+        self.pitch = 0.0
+        self.gyro_pitch = 0.0
+
+        # ---- 关节角缓存（position, rad）----
+        # name 顺序: right1, right2, left1, left2, rightwheel, leftwheel
+        self.right1 = 0.0
+        self.right2 = 0.0
+        self.left1 = 0.0
+        self.left2 = 0.0
+
+        # ---- 五连杆运动学对象（左右各一）----
+        self.links_left = FiveLinksParam(self.dt)
+        self.links_right = FiveLinksParam(self.dt)
+
+        # ---- 腿长 PID（增益照主循环 157/158 行）----
+        self.left_L0_pid = PIDController(700.0, 0.0, 5.0, 150.0, 0.0)
+        self.right_L0_pid = PIDController(700.0, 0.0, 5.0, 150.0, 0.0)
+
+        self.create_subscription(Imu, '/imu', self.imu_cb, 10)
+        self.create_subscription(JointState, '/joint_states', self.joint_cb, 10)
+        self.create_subscription(Twist, '/cmd_vel', self.cmd_vel_cb, 10)
+        self.cmd_pub = self.create_publisher(WheelLegCmd, '/actuator_cmd', 10)
+        self.timer = self.create_timer(self.dt, self.tick)
+
+    # ---------- 回调：只缓存最新值 ----------
+    def imu_cb(self, msg):
+        x, y, z, w = msg.orientation.x, msg.orientation.y, msg.orientation.z, msg.orientation.w
+        # 四元数 -> pitch（绕 y 轴俯仰）
+        sin_pitch = 2.0 * (w * y - z * x)
+        sin_pitch = max(-1.0, min(1.0, sin_pitch))
+        self.pitch = math.asin(sin_pitch)
+        self.gyro_pitch = msg.angular_velocity.y
+
+    def cmd_vel_cb(self, msg):
+        self.target_v = msg.linear.x
+
+    def joint_cb(self, msg):
+        # 容错：长度不足时保持上一帧
+        if len(msg.position) >= 4:
+            self.right1 = msg.position[0]
+            self.right2 = msg.position[1]
+            self.left1 = msg.position[2]
+            self.left2 = msg.position[3]
+        if len(msg.velocity) >= 6:
+            self.cur_right_wheel = msg.velocity[4]
+            self.cur_left_wheel = msg.velocity[5]
+
+    # ---------- 轮速 PI（阶段 2）----------
+    def wheel_pi_step(self, target_w, cur_w, integral):
+        error = target_w - cur_w
+        integral += error * self.dt
+        integral = max(-self.wheel_integral_limit, min(integral, self.wheel_integral_limit))
+        torque = self.wheel_kp * error + self.wheel_ki * integral
+        torque = max(-self.wheel_torque_limit, min(torque, self.wheel_torque_limit))
+        return torque, integral
+
+    # ---------- 单条腿的腿长闭环 -> 两个关节力矩 ----------
+    def leg_control(self, links, leg_flag, m1, m2, l0_pid):
+        links.forward_kinematics_cal(leg_flag, m1, m2, self.pitch, self.gyro_pitch)
+
+        # 腿长闭环：F_0_ctrl 把实测 L_0 拉向目标腿长
+        f0_ctrl = l0_pid.compute(links.L_0, self.target_length)
+        # 自重支撑项（照主循环原样保留）；cos(theta) 近零时按 0 保护
+        cos_theta = math.cos(links.theta)
+        f0 = (4.0 / cos_theta) if abs(cos_theta) > 1e-3 else 0.0
+        f0 = f0 + f0_ctrl
+        f0 = float(np.clip(f0, -100.0, 100.0))
+
+        # 阶段 3：T_p = 0（姿态/平衡力矩属阶段 4 LQR，暂不接）
+        t_p = 0.0
+        t1, t2 = links.vmc_torque_cal(f0, t_p)
+        return t1, t2, links.L_0
+
+    def tick(self):
+        # 轮力矩（阶段 2 保留）
+        target_w = self.target_v / self.wheel_radius
+        right_torque, self.right_integral = self.wheel_pi_step(
+            target_w, self.cur_right_wheel, self.right_integral)
+        left_torque, self.left_integral = self.wheel_pi_step(
+            target_w, self.cur_left_wheel, self.left_integral)
+
+        # 左右腿腿长闭环 -> 4 个腿关节力矩
+        # 左腿 flag=1：left1(idx2) -> phi1, left2(idx3) -> phi4
+        l_phi1, l_phi4, _ = self.leg_control(
+            self.links_left, 1, self.left1, self.left2, self.left_L0_pid)
+        # 右腿 flag=0：right1(idx0) -> phi1, right2(idx1) -> phi4
+        r_phi1, r_phi4, _ = self.leg_control(
+            self.links_right, 0, self.right1, self.right2, self.right_L0_pid)
+
+        cmd = WheelLegCmd()
+        cmd.right_phi1 = float(np.clip(r_phi1, -6.0, 6.0))
+        cmd.right_phi4 = float(np.clip(r_phi4, -6.0, 6.0))
+        cmd.left_phi1 = float(np.clip(l_phi1, -6.0, 6.0))
+        cmd.left_phi4 = float(np.clip(l_phi4, -6.0, 6.0))
+        # 教程约定：右轮取负、左轮正
+        cmd.right_wheel = -right_torque
+        cmd.left_wheel = left_torque
+        self.cmd_pub.publish(cmd)
+
+
+def main():
+    rclpy.init()
+    node = WheelLegController()
+    rclpy.spin(node)
+    node.destroy_node()
+    rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

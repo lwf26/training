@@ -9,6 +9,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/ChassisCmd.msg"
   "msg/WheelLegCmd.msg"
   "srv/SetGimbalAngle.srv"
+  "msg/MyStatus.msg"
 )
 
 ament_export_dependencies(rosidl_default_runtime)
